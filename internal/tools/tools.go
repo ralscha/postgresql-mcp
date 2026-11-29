@@ -176,7 +176,22 @@ type TableInput struct {
 	Table string `json:"table" jsonschema:"Table name as table or schema.table; unqualified names use the public schema."`
 }
 
+func columnDictionary(columns []map[string]any) string {
+	cell := func(v any) string {
+		if v == nil {
+			return ""
+		}
+		return strings.NewReplacer("\\", "\\\\", "|", "\\|").Replace(strings.Join(strings.Fields(fmt.Sprint(v)), " "))
+	}
+	rows := []string{"| Column | Type | Nullable | Comment |", "| --- | --- | --- | --- |"}
+	for _, c := range columns {
+		rows = append(rows, fmt.Sprintf("| %s | %s | %s | %s |", cell(c["name"]), cell(c["dataType"]), cell(c["nullable"]), cell(c["comment"])))
+	}
+	return strings.Join(rows, "\n")
+}
+
 type DescribeTableOutput struct {
+	Dictionary  string           `json:"dictionary" jsonschema:"Markdown column data dictionary including comments"`
 	Columns     []map[string]any `json:"columns"`
 	PrimaryKeys []map[string]any `json:"primaryKeys"`
 	ForeignKeys []map[string]any `json:"foreignKeys"`
@@ -199,8 +214,11 @@ SELECT c.column_name AS name,
        c.is_nullable AS nullable,
        c.is_identity AS identity,
        c.column_default AS "default",
-       c.udt_name AS "udtName"
+       c.udt_name AS "udtName", pg_catalog.col_description(t.oid, a.attnum) AS comment
 FROM information_schema.columns c
+JOIN pg_catalog.pg_namespace n ON n.nspname = c.table_schema
+JOIN pg_catalog.pg_class t ON t.relnamespace=n.oid AND t.relname=c.table_name
+JOIN pg_catalog.pg_attribute a ON a.attrelid=t.oid AND a.attname=c.column_name
 WHERE c.table_schema = $1 AND c.table_name = $2
 ORDER BY c.ordinal_position`, schema, table)
 	if err != nil {
@@ -248,15 +266,16 @@ JOIN pg_catalog.pg_am access_method ON index_info.relam = access_method.oid
 WHERE schema_info.nspname = $1 AND table_info.relname = $2
 	  AND index_metadata.indisprimary = false
 ORDER BY index_info.relname`, schema, table)
-	return nil, DescribeTableOutput{Columns: columns, PrimaryKeys: pks, ForeignKeys: fks, Indexes: indexes}, err
+	return nil, DescribeTableOutput{Dictionary: columnDictionary(columns), Columns: columns, PrimaryKeys: pks, ForeignKeys: fks, Indexes: indexes}, err
 }
 
 // ---- list_table ----
 
 type ListTableInput struct {
-	Schema string `json:"schema,omitempty" jsonschema:"Exact schema name; omit to include every schema."`
-	Filter string `json:"filter,omitempty" jsonschema:"Table-name filter; use * as a wildcard."`
-	Limit  int    `json:"limit,omitempty" jsonschema:"Maximum rows; defaults to 200 and is capped at 1000."`
+	WithoutPrimaryKey bool   `json:"without_primary_key,omitempty" jsonschema:"Only return tables without a primary key."`
+	Schema            string `json:"schema,omitempty" jsonschema:"Exact schema name; omit to include every schema."`
+	Filter            string `json:"filter,omitempty" jsonschema:"Table-name filter; use * as a wildcard."`
+	Limit             int    `json:"limit,omitempty" jsonschema:"Maximum rows; defaults to 200 and is capped at 1000."`
 }
 
 func (r *Registry) listTable(ctx context.Context, _ *mcp.CallToolRequest, in ListTableInput) (*mcp.CallToolResult, RowsOutput, error) {
@@ -265,13 +284,18 @@ func (r *Registry) listTable(ctx context.Context, _ *mcp.CallToolRequest, in Lis
 	limit := bounded(in.Limit, 200, 1000)
 	rows, err := r.client.Query(ctx, `
 SELECT table_schema AS schema, table_name AS table
-FROM information_schema.tables
+FROM information_schema.tables visible
 WHERE table_type = 'BASE TABLE'
   AND ($1 = '' OR table_schema = $1)
 	AND ($1 <> '' OR (table_schema NOT IN ('information_schema', 'pg_catalog') AND table_schema NOT LIKE 'pg_toast%'))
   AND ($2 = '' OR table_name LIKE $2 ESCAPE '\')
+  AND (NOT $4::boolean OR NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_constraint pk
+    JOIN pg_catalog.pg_class t ON t.oid=pk.conrelid
+    JOIN pg_catalog.pg_namespace n ON n.oid=t.relnamespace
+    WHERE pk.contype='p' AND n.nspname=visible.table_schema AND t.relname=visible.table_name))
 ORDER BY table_schema, table_name
-LIMIT $3`, in.Schema, patternOrEmpty(in.Filter), limit)
+LIMIT $3`, in.Schema, patternOrEmpty(in.Filter), limit, in.WithoutPrimaryKey)
 	return nil, RowsOutput{Rows: rows}, err
 }
 

@@ -76,6 +76,22 @@ func TestPostgreSQLIntegration(t *testing.T) {
 	}
 
 	registry := &Registry{client: client}
+	if _, err := client.Exec(ctx, `COMMENT ON COLUMN mcp_integration.child.a IS 'child | identifier'`); err != nil {
+		t.Fatal(err)
+	}
+	_, missing, err := registry.listTable(ctx, nil, ListTableInput{Schema: "mcp_integration", WithoutPrimaryKey: true})
+	if err != nil || len(missing.Rows) != 2 {
+		t.Fatalf("tables without PK: %+v %v", missing, err)
+	}
+	for _, row := range missing.Rows {
+		if row["table"] == "atomic_insert" {
+			t.Fatal("primary key table listed")
+		}
+	}
+	_, dictionary, err := registry.describeTable(ctx, nil, TableInput{Table: "mcp_integration.child"})
+	if err != nil || !strings.Contains(dictionary.Dictionary, `child \| identifier`) {
+		t.Fatalf("dictionary: %s, %v", dictionary.Dictionary, err)
+	}
 
 	_, limited, err := registry.readData(ctx, nil, QueryInput{Query: "SELECT generate_series(1, 10) AS n LIMIT 8", MaxRows: 100})
 	if err != nil {
